@@ -55,8 +55,12 @@ async function sendBitcoin() {
   ]);
 
   try {
-    const keyPair = bitcoin.ECPair.fromWIF(privKey, network);
-    const fromAddress = bitcoin.payments.p2pkh({ pubkey: keyPair.publicKey, network }).address;
+    const keyPair = ECPair.fromWIF(privKey, network);
+    
+    // FIX 1: Gunakan p2wpkh (SegWit) agar cocok dengan generateWallet
+    const { address: fromAddress } = bitcoin.payments.p2wpkh({ pubkey: keyPair.publicKey, network });
+
+    console.log(`Mengambil UTXO dari: ${fromAddress}`); // Debugging check
 
     const utxos = (await axios.get(`https://blockstream.info/api/address/${fromAddress}/utxo`)).data;
 
@@ -66,12 +70,18 @@ async function sendBitcoin() {
     for (const utxo of utxos) {
       if (totalInput >= +amount + +fee) break;
 
-      const txHex = (await axios.get(`https://blockstream.info/api/tx/${utxo.txid}/hex`)).data;
-
+      // FIX 2: SegWit butuh 'witnessUtxo', bukan full hex tx lama
+      // Kita perlu fetch value pastinya (biasanya sudah ada di object utxo dari API blockstream)
+      // Tapi API blockstream UTXO object sudah punya value, jadi aman.
+      
       psbt.addInput({
         hash: utxo.txid,
         index: utxo.vout,
-        nonWitnessUtxo: Buffer.from(txHex, 'hex'),
+        // PENTING: Untuk SegWit (P2WPKH), kita wajib menyertakan witnessUtxo
+        witnessUtxo: {
+          script: bitcoin.payments.p2wpkh({ pubkey: keyPair.publicKey, network }).output,
+          value: utxo.value,
+        },
       });
 
       totalInput += utxo.value;
@@ -86,9 +96,11 @@ async function sendBitcoin() {
 
     const change = totalInput - (+amount + +fee);
     if (change > 0) {
+      // Kembalian dikirim ke alamat sendiri (Address Reuse - ok untuk simpel)
       psbt.addOutput({ address: fromAddress, value: change });
     }
 
+    // Sign
     for (let i = 0; i < psbt.inputCount; i++) {
       psbt.signInput(i, keyPair);
     }
@@ -97,11 +109,14 @@ async function sendBitcoin() {
     psbt.finalizeAllInputs();
 
     const txHex = psbt.extractTransaction().toHex();
+    
+    // Broadcast
     const txid = (await axios.post('https://blockstream.info/api/tx', txHex)).data;
 
     console.log(`\n🚀 Transaksi dikirim! TXID: ${txid}`);
   } catch (err) {
     console.error('\n❌ Gagal mengirim transaksi:', err.message || err);
+    console.error(err); // Print full error log
   }
 }
 
